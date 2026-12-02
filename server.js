@@ -55,12 +55,6 @@ async function expireIfDue(o) {
   if (o && o.status === 'awaiting_payment' && o.expires_at && new Date(o.expires_at) < new Date()) { await store.update(o.id, { status: 'expired', updated_at: now() }); o.status = 'expired' }
   return o
 }
-// unique payable amount (base minus 1-99 paise) so each payment can be matched to its order in the bank statement
-async function uniqueAmount(base) {
-  const since = new Date(Date.now() - 48 * 3600e3).toISOString()
-  for (let i = 0; i < 40; i++) { const a = Math.round((base - (1 + crypto.randomInt(99)) / 100) * 100) / 100; if (!(await store.amountTaken(a, since))) return a }
-  return Math.round((base - (1 + crypto.randomInt(99)) / 100) * 100) / 100
-}
 const newRef = () => 'RP' + crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 7)
 
 /* ---------- routes ---------- */
@@ -79,7 +73,9 @@ async function route(req, res, url) {
     const features = Array.isArray(b.features) ? [...new Set(b.features.map(String).filter((f) => FEATURES.includes(f)))] : []
     let base = PRICE
     if (b.amount != null && Number(b.amount) !== PRICE) { const v = Math.round(Number(b.amount) * 100) / 100; if (!(v >= 1 && v <= PRICE)) return send(res, 400, { error: `Amount must be between ₹1 and ₹${PRICE}.` }); base = v }
-    const amount = base >= 2 ? await uniqueAmount(base) : base
+    // Charge the exact amount. Shaving paise made SBI and other apps reject the payment
+    // ("exceeded the bank limit") even for ₹1. Orders are matched by the ref in the UPI note + UTR.
+    const amount = base
     const secret = crypto.randomBytes(18).toString('base64url'), t = now()
     const order = { id: crypto.randomUUID(), ref: newRef(), secret_hash: sha(secret), status: 'awaiting_payment', ...o, features, amount, base_amount: base, screenshot: false,
       ip: ipOf(req), ua: clean(req.headers['user-agent'], 200), created_at: t, updated_at: t, expires_at: new Date(Date.now() + PAY_WINDOW_MIN * 60e3).toISOString() }
@@ -88,7 +84,7 @@ async function route(req, res, url) {
   }
 
   // customer order actions
-  const om = p.match(/^\/api\/orders\/([0-9a-f-]{36})(?:\/(claim|cancel|renew))?$/)
+  const om = p.match(/^\/api\/orders\/([0-9a-f-]{36})(?:\/(claim|cancel|renew|attempt))?$/)
   if (om) {
     const o = await expireIfDue(await store.get(om[1]))
     const b = m === 'POST' ? await readJson(req) : {}
@@ -104,6 +100,13 @@ async function route(req, res, url) {
       const t = now()
       await store.update(o.id, { status: 'claimed', utr: utr || null, screenshot: !!b.screenshot, method: clean(b.method, 20) || null, claimed_at: t, updated_at: t })
       return send(res, 200, { ...publicOrder(o), status: 'claimed' })
+    }
+    if (om[2] === 'attempt') {
+      const app = clean(b.app, 24) || 'upi'
+      const prev = Array.isArray(o.attempts) ? o.attempts : []
+      const attempts = [...prev, { app, at: now() }].slice(-12)
+      await store.update(o.id, { attempts, updated_at: now() })
+      return send(res, 200, { ok: true })
     }
     if (om[2] === 'cancel') { if (o.status === 'awaiting_payment') await store.update(o.id, { status: 'cancelled', updated_at: now() }); return send(res, 200, { ok: true }) }
     if (om[2] === 'renew') {

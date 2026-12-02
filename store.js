@@ -2,7 +2,8 @@
 import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs'
 
 const COLS = ['id', 'ref', 'secret_hash', 'status', 'shop', 'name', 'phone', 'addr', 'insta', 'geo', 'features', 'notes', 'amount', 'base_amount',
-  'method', 'utr', 'screenshot', 'admin_note', 'ip', 'ua', 'created_at', 'updated_at', 'expires_at', 'claimed_at', 'verified_at']
+  'method', 'utr', 'screenshot', 'admin_note', 'ip', 'ua', 'created_at', 'updated_at', 'expires_at', 'claimed_at', 'verified_at', 'attempts']
+const jsonCol = (c) => c === 'features' || c === 'attempts'
 
 export async function openStore() {
   if (process.env.DATABASE_URL) return pgStore()
@@ -19,12 +20,13 @@ async function pgStore() {
     admin_note text, ip text, ua text, created_at timestamptz not null, updated_at timestamptz not null,
     expires_at timestamptz, claimed_at timestamptz, verified_at timestamptz)`)
   await pool.query('create index if not exists rovs_orders_created on rovs_orders (created_at desc)')
+  await pool.query("alter table rovs_orders add column if not exists attempts jsonb default '[]'")
   const row = (r) => r && { ...r, amount: Number(r.amount), base_amount: Number(r.base_amount) }
   return {
     kind: 'postgres',
-    async insert(o) { const k = COLS.filter((c) => o[c] !== undefined); await pool.query(`insert into rovs_orders (${k.join(',')}) values (${k.map((_, i) => '$' + (i + 1)).join(',')})`, k.map((c) => c === 'features' ? JSON.stringify(o[c]) : o[c])) },
+    async insert(o) { const k = COLS.filter((c) => o[c] !== undefined); await pool.query(`insert into rovs_orders (${k.join(',')}) values (${k.map((_, i) => '$' + (i + 1)).join(',')})`, k.map((c) => jsonCol(c) ? JSON.stringify(o[c] ?? []) : o[c])) },
     async get(id) { return row((await pool.query('select * from rovs_orders where id=$1', [id])).rows[0]) },
-    async update(id, patch) { const k = Object.keys(patch); if (!k.length) return; await pool.query(`update rovs_orders set ${k.map((c, i) => `${c}=$${i + 2}`).join(',')} where id=$1`, [id, ...k.map((c) => c === 'features' ? JSON.stringify(patch[c]) : patch[c])]) },
+    async update(id, patch) { const k = Object.keys(patch); if (!k.length) return; await pool.query(`update rovs_orders set ${k.map((c, i) => `${c}=$${i + 2}`).join(',')} where id=$1`, [id, ...k.map((c) => jsonCol(c) ? JSON.stringify(patch[c] ?? []) : patch[c])]) },
     async list(limit = 500) { return (await pool.query('select * from rovs_orders order by created_at desc limit $1', [limit])).rows.map(row) },
     async amountTaken(amount, since) { return (await pool.query("select 1 from rovs_orders where amount=$1 and created_at>$2 and status not in ('expired','cancelled') limit 1", [amount, since])).rowCount > 0 },
   }
