@@ -1,0 +1,164 @@
+// Rovs Productions order + payment-tracking API (no card data, no UPI PINs: customers pay in their own UPI app).
+import http from 'node:http'
+import crypto from 'node:crypto'
+import { openStore } from './store.js'
+
+const PORT = Number(process.env.PORT || 8790)
+const VPA = process.env.VPA || '7355757202@upi'
+const PRICE = Number(process.env.PRICE || 5000)
+const ADMIN_PHONE = process.env.ADMIN_PHONE || ''
+const ADMIN_PASS_HASH = process.env.ADMIN_PASS_HASH || '' // scrypt$<saltHex>$<hashHex>, made with `npm run hash`
+const SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex')
+const ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://rovsengine-ai.github.io,http://localhost:8765,http://127.0.0.1:8765').split(',')
+const PAY_WINDOW_MIN = 10
+const FEATURES = ['live_rates', 'catalogue', 'orders', 'rate_alerts', 'gold_scheme', 'old_gold', 'repair', 'billing', 'khata', 'ai_chat', 'hindi', 'video_call', 'custom_order', 'offers', 'loyalty', 'certificates']
+
+const store = await openStore()
+console.log(`[api] store=${store.kind} origins=${ORIGINS.join(' ')} admin=${ADMIN_PHONE ? 'configured' : 'NOT configured'}`)
+
+/* ---------- helpers ---------- */
+const now = () => new Date().toISOString()
+const sha = (s) => crypto.createHash('sha256').update(s).digest('hex')
+const clean = (v, max) => String(v ?? '').replace(/[\u0000-\u0008\u000B-\u001F\u007F‪-‮⁦-⁩]/g, '').trim().slice(0, max)
+const eq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y) }
+const sign = (data) => { const p = Buffer.from(JSON.stringify(data)).toString('base64url'); return p + '.' + crypto.createHmac('sha256', SECRET).update(p).digest('base64url') }
+const unsign = (tok) => {
+  const [p, s] = String(tok || '').split('.'); if (!p || !s) return null
+  if (!eq(s, crypto.createHmac('sha256', SECRET).update(p).digest('base64url'))) return null
+  try { const d = JSON.parse(Buffer.from(p, 'base64url').toString()); return d.exp > Date.now() ? d : null } catch { return null }
+}
+function checkPassword(pass) {
+  const [alg, salt, hash] = ADMIN_PASS_HASH.split('$'); if (alg !== 'scrypt' || !salt || !hash) return false
+  return eq(crypto.scryptSync(String(pass), Buffer.from(salt, 'hex'), 32).toString('hex'), hash)
+}
+// simple in-memory rate limiter
+const hits = new Map()
+const limited = (key, max, windowMs) => { const t = Date.now(), a = (hits.get(key) || []).filter((x) => t - x < windowMs); a.push(t); hits.set(key, a); return a.length > max }
+setInterval(() => { const t = Date.now(); for (const [k, a] of hits) if (!a.some((x) => t - x < 3600e3)) hits.delete(k) }, 600e3).unref()
+
+const ipOf = (req) => clean((req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket.remoteAddress, 64)
+function send(res, code, body, extra = {}) {
+  const isStr = typeof body === 'string'
+  res.writeHead(code, { 'content-type': isStr ? 'text/plain; charset=utf-8' : 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', ...extra })
+  res.end(isStr ? body : JSON.stringify(body))
+}
+const readJson = (req) => new Promise((resolve, reject) => {
+  let n = 0; const chunks = []
+  req.on('data', (c) => { n += c.length; if (n > 16384) { reject(Object.assign(new Error('too large'), { code: 413 })); req.destroy() } else chunks.push(c) })
+  req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}) } catch { reject(Object.assign(new Error('bad json'), { code: 400 })) } })
+  req.on('error', reject)
+})
+const publicOrder = (o) => ({ id: o.id, ref: o.ref, status: o.status, amount: o.amount, vpa: VPA, expiresAt: o.expires_at })
+const adminOrder = (o) => { const { secret_hash, ...rest } = o; return rest }
+
+async function expireIfDue(o) {
+  if (o && o.status === 'awaiting_payment' && o.expires_at && new Date(o.expires_at) < new Date()) { await store.update(o.id, { status: 'expired', updated_at: now() }); o.status = 'expired' }
+  return o
+}
+// unique payable amount (base minus 1-99 paise) so each payment can be matched to its order in the bank statement
+async function uniqueAmount(base) {
+  const since = new Date(Date.now() - 48 * 3600e3).toISOString()
+  for (let i = 0; i < 40; i++) { const a = Math.round((base - (1 + crypto.randomInt(99)) / 100) * 100) / 100; if (!(await store.amountTaken(a, since))) return a }
+  return Math.round((base - (1 + crypto.randomInt(99)) / 100) * 100) / 100
+}
+const newRef = () => 'RP' + crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 7)
+
+/* ---------- routes ---------- */
+async function route(req, res, url) {
+  const p = url.pathname, m = req.method
+  if (p === '/api/health') return send(res, 200, { ok: true, store: store.kind })
+
+  // create order
+  if (m === 'POST' && p === '/api/orders') {
+    if (limited('o:' + ipOf(req), 12, 3600e3)) return send(res, 429, { error: 'Too many orders from this network. Please try later or WhatsApp us.' })
+    const b = await readJson(req)
+    const o = { shop: clean(b.shop, 50), name: clean(b.name, 50), phone: clean(b.phone, 10).replace(/\D/g, ''), addr: clean(b.addr, 300), insta: clean(b.insta, 60).replace(/^@+/, ''), geo: clean(b.geo, 80), notes: clean(b.notes, 600) }
+    if (!o.shop || !o.name || o.addr.length < 5) return send(res, 400, { error: 'Please fill shop, owner name and address.' })
+    if (!/^[6-9]\d{9}$/.test(o.phone)) return send(res, 400, { error: 'Enter a valid 10-digit mobile number.' })
+    if (o.geo && !/^https:\/\/maps\.google\.com\/\?q=-?\d+\.\d+,-?\d+\.\d+$/.test(o.geo)) o.geo = ''
+    const features = Array.isArray(b.features) ? [...new Set(b.features.map(String).filter((f) => FEATURES.includes(f)))] : []
+    let base = PRICE
+    if (b.amount != null && Number(b.amount) !== PRICE) { const v = Math.round(Number(b.amount) * 100) / 100; if (!(v >= 1 && v <= PRICE)) return send(res, 400, { error: `Amount must be between ₹1 and ₹${PRICE}.` }); base = v }
+    const amount = base >= 2 ? await uniqueAmount(base) : base
+    const secret = crypto.randomBytes(18).toString('base64url'), t = now()
+    const order = { id: crypto.randomUUID(), ref: newRef(), secret_hash: sha(secret), status: 'awaiting_payment', ...o, features, amount, base_amount: base, screenshot: false,
+      ip: ipOf(req), ua: clean(req.headers['user-agent'], 200), created_at: t, updated_at: t, expires_at: new Date(Date.now() + PAY_WINDOW_MIN * 60e3).toISOString() }
+    await store.insert(order)
+    return send(res, 201, { ...publicOrder(order), token: secret })
+  }
+
+  // customer order actions
+  const om = p.match(/^\/api\/orders\/([0-9a-f-]{36})(?:\/(claim|cancel|renew))?$/)
+  if (om) {
+    const o = await expireIfDue(await store.get(om[1]))
+    const b = m === 'POST' ? await readJson(req) : {}
+    const tok = m === 'GET' ? url.searchParams.get('token') : b.token
+    if (!o || !tok || !eq(sha(String(tok)), o.secret_hash)) return send(res, 404, { error: 'Order not found.' })
+    if (m === 'GET' && !om[2]) return send(res, 200, publicOrder(o))
+    if (m !== 'POST') return send(res, 405, { error: 'Method not allowed' })
+    if (om[2] === 'claim') {
+      if (['verified', 'rejected', 'cancelled'].includes(o.status)) return send(res, 409, { error: 'This order is already ' + o.status + '.' })
+      const utr = clean(b.utr, 12).replace(/\D/g, '')
+      if (utr && utr.length !== 12) return send(res, 400, { error: 'UTR must be 12 digits.' })
+      if (!utr && !b.screenshot) return send(res, 400, { error: 'Add the UTR or confirm you will send a screenshot.' })
+      const t = now()
+      await store.update(o.id, { status: 'claimed', utr: utr || null, screenshot: !!b.screenshot, method: clean(b.method, 20) || null, claimed_at: t, updated_at: t })
+      return send(res, 200, { ...publicOrder(o), status: 'claimed' })
+    }
+    if (om[2] === 'cancel') { if (o.status === 'awaiting_payment') await store.update(o.id, { status: 'cancelled', updated_at: now() }); return send(res, 200, { ok: true }) }
+    if (om[2] === 'renew') {
+      if (!['awaiting_payment', 'expired'].includes(o.status)) return send(res, 409, { error: 'Order can no longer be renewed.' })
+      const exp = new Date(Date.now() + PAY_WINDOW_MIN * 60e3).toISOString()
+      await store.update(o.id, { status: 'awaiting_payment', expires_at: exp, updated_at: now() })
+      return send(res, 200, { ...publicOrder(o), status: 'awaiting_payment', expiresAt: exp })
+    }
+  }
+
+  // admin login
+  if (m === 'POST' && p === '/api/admin/login') {
+    const ip = ipOf(req)
+    if (limited('l:' + ip, 6, 15 * 60e3)) return send(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' })
+    const b = await readJson(req)
+    const phone = clean(b.phone, 24).replace(/\D/g, '').slice(-10)
+    await new Promise((r) => setTimeout(r, 300 + crypto.randomInt(300)))
+    if (!ADMIN_PHONE || !eq(phone, ADMIN_PHONE) || !checkPassword(b.password)) return send(res, 401, { error: 'Wrong phone number or password.' })
+    return send(res, 200, { token: sign({ role: 'admin', exp: Date.now() + 12 * 3600e3 }) })
+  }
+
+  if (p.startsWith('/api/admin/')) {
+    const auth = (req.headers.authorization || '').replace(/^Bearer /, '')
+    const s = unsign(auth); if (!s || s.role !== 'admin') return send(res, 401, { error: 'Please log in again.' })
+    if (m === 'GET' && p === '/api/admin/orders') {
+      const rows = await Promise.all((await store.list(1000)).map(expireIfDue))
+      return send(res, 200, { orders: rows.map(adminOrder), vpa: VPA, features: FEATURES })
+    }
+    const am = p.match(/^\/api\/admin\/orders\/([0-9a-f-]{36})$/)
+    if (m === 'POST' && am) {
+      const b = await readJson(req), o = await store.get(am[1]); if (!o) return send(res, 404, { error: 'Not found' })
+      const patch = { updated_at: now() }
+      if (b.status) { if (!['verified', 'rejected', 'claimed', 'awaiting_payment'].includes(b.status)) return send(res, 400, { error: 'Bad status' }); patch.status = b.status; if (b.status === 'verified') patch.verified_at = now() }
+      if (b.admin_note != null) patch.admin_note = clean(b.admin_note, 500)
+      await store.update(o.id, patch)
+      return send(res, 200, adminOrder({ ...o, ...patch }))
+    }
+    if (m === 'GET' && p === '/api/admin/export.csv') {
+      const rows = await store.list(5000), cols = ['created_at', 'ref', 'status', 'amount', 'base_amount', 'utr', 'screenshot', 'method', 'shop', 'name', 'phone', 'addr', 'insta', 'geo', 'features', 'notes', 'admin_note', 'claimed_at', 'verified_at']
+      // neutralise spreadsheet formula injection
+      const cell = (v) => { let s = Array.isArray(v) ? v.join('; ') : v == null ? '' : v instanceof Date ? v.toISOString() : String(v); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"' }
+      return send(res, 200, [cols.join(','), ...rows.map((r) => cols.map((c) => cell(r[c])).join(','))].join('\r\n'), { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="rovs-orders.csv"' })
+    }
+  }
+  return send(res, 404, { error: 'Not found' })
+}
+
+http.createServer(async (req, res) => {
+  const origin = req.headers.origin
+  if (origin && ORIGINS.includes(origin)) res.setHeader('access-control-allow-origin', origin), res.setHeader('vary', 'origin')
+  if (req.method === 'OPTIONS') {
+    if (!origin || !ORIGINS.includes(origin)) return send(res, 403, { error: 'Origin not allowed' })
+    res.writeHead(204, { 'access-control-allow-methods': 'GET,POST', 'access-control-allow-headers': 'content-type,authorization', 'access-control-max-age': '600' }); return res.end()
+  }
+  if (origin && !ORIGINS.includes(origin)) return send(res, 403, { error: 'Origin not allowed' })
+  try { await route(req, res, new URL(req.url, 'http://x')) }
+  catch (e) { const code = e.code === 413 || e.code === 400 ? e.code : 500; if (code === 500) console.error(e); send(res, code, { error: code === 500 ? 'Server error. Please WhatsApp us.' : e.message }) }
+}).listen(PORT, () => console.log(`[api] listening on ${PORT}`))
