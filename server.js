@@ -4,7 +4,7 @@ import crypto from 'node:crypto'
 import { openStore } from './store.js'
 
 const PORT = Number(process.env.PORT || 8790)
-const VPA = process.env.VPA || '7355757202@upi'
+const VPA = process.env.VPA || '7355757202@hdfc'
 const PRICE = Number(process.env.PRICE || 5000)
 const ADMIN_PHONE = process.env.ADMIN_PHONE || ''
 const ADMIN_PASS_HASH = process.env.ADMIN_PASS_HASH || '' // scrypt$<saltHex>$<hashHex>, made with `npm run hash`
