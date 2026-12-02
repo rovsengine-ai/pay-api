@@ -1,0 +1,31 @@
+databases:
+  - name: rovs-pay-db
+    databaseName: rovs_pay_db
+    user: rovs_pay_db_user
+    plan: free
+    region: singapore
+    postgresMajorVersion: "16"
+services:
+  - type: web
+    name: rovs-pay-api
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: rovs-pay-db
+          property: connectionString
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_PHONE
+        sync: false
+      - key: ADMIN_PASS_HASH
+        sync: false
+      - key: ALLOWED_ORIGINS
+        value: https://rovsengine-ai.github.io
+      - key: NODE_VERSION
+        value: "22"
