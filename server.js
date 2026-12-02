@@ -10,7 +10,7 @@ const ADMIN_PHONE = process.env.ADMIN_PHONE || ''
 const ADMIN_PASS_HASH = process.env.ADMIN_PASS_HASH || '' // scrypt$<saltHex>$<hashHex>, made with `npm run hash`
 const SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex')
 const ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://rovsengine-ai.github.io,http://localhost:8765,http://127.0.0.1:8765').split(',')
-const PAY_WINDOW_MIN = 10
+const PAY_WINDOW_MIN = 60
 const FEATURES = ['live_rates', 'catalogue', 'orders', 'rate_alerts', 'gold_scheme', 'old_gold', 'repair', 'billing', 'khata', 'ai_chat', 'hindi', 'video_call', 'custom_order', 'offers', 'loyalty', 'certificates']
 
 const store = await openStore()
@@ -97,6 +97,8 @@ async function route(req, res, url) {
       const utr = clean(b.utr, 12).replace(/\D/g, '')
       if (utr && utr.length !== 12) return send(res, 400, { error: 'UTR must be 12 digits.' })
       if (!utr && !b.screenshot) return send(res, 400, { error: 'Add the UTR or confirm you will send a screenshot.' })
+      // the same UTR can't be used to claim two orders
+      if (utr && (await store.list(5000)).some((x) => x.id !== o.id && x.utr === utr && x.status !== 'rejected')) return send(res, 409, { error: 'This UTR is already used on another order. Please check the 12-digit number in your UPI app.' })
       const t = now()
       await store.update(o.id, { status: 'claimed', utr: utr || null, screenshot: !!b.screenshot, method: clean(b.method, 20) || null, claimed_at: t, updated_at: t })
       return send(res, 200, { ...publicOrder(o), status: 'claimed' })
