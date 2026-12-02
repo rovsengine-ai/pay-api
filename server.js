@@ -64,7 +64,7 @@ async function route(req, res, url) {
 
   // create order
   if (m === 'POST' && p === '/api/orders') {
-    if (limited('o:' + ipOf(req), 12, 3600e3)) return send(res, 429, { error: 'Too many orders from this network. Please try later or WhatsApp us.' })
+    if (limited('o:' + ipOf(req), 40, 3600e3)) return send(res, 429, { error: 'Too many orders from this network. Please try later or WhatsApp us.' })
     const b = await readJson(req)
     const o = { shop: clean(b.shop, 50), name: clean(b.name, 50), phone: clean(b.phone, 10).replace(/\D/g, ''), addr: clean(b.addr, 300), insta: clean(b.insta, 60).replace(/^@+/, ''), geo: clean(b.geo, 80), notes: clean(b.notes, 600) }
     if (!o.shop || !o.name || o.addr.length < 5) return send(res, 400, { error: 'Please fill shop, owner name and address.' })
