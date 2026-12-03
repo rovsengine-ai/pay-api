@@ -2,8 +2,8 @@
 import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs'
 
 const COLS = ['id', 'ref', 'secret_hash', 'status', 'shop', 'name', 'phone', 'addr', 'insta', 'geo', 'features', 'notes', 'amount', 'base_amount',
-  'method', 'utr', 'screenshot', 'admin_note', 'ip', 'ua', 'created_at', 'updated_at', 'expires_at', 'claimed_at', 'verified_at', 'attempts']
-const jsonCol = (c) => c === 'features' || c === 'attempts'
+  'method', 'utr', 'screenshot', 'admin_note', 'ip', 'ua', 'created_at', 'updated_at', 'expires_at', 'claimed_at', 'verified_at', 'attempts', 'events']
+const jsonCol = (c) => c === 'features' || c === 'attempts' || c === 'events'
 
 export async function openStore() {
   if (process.env.DATABASE_URL) return pgStore()
@@ -21,6 +21,7 @@ async function pgStore() {
     expires_at timestamptz, claimed_at timestamptz, verified_at timestamptz)`)
   await pool.query('create index if not exists rovs_orders_created on rovs_orders (created_at desc)')
   await pool.query("alter table rovs_orders add column if not exists attempts jsonb default '[]'")
+  await pool.query("alter table rovs_orders add column if not exists events jsonb default '[]'")
   const row = (r) => r && { ...r, amount: Number(r.amount), base_amount: Number(r.base_amount) }
   return {
     kind: 'postgres',

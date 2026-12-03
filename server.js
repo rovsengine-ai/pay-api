@@ -77,14 +77,14 @@ async function route(req, res, url) {
     // ("exceeded the bank limit") even for ₹1. Orders are matched by the ref in the UPI note + UTR.
     const amount = base
     const secret = crypto.randomBytes(18).toString('base64url'), t = now()
-    const order = { id: crypto.randomUUID(), ref: newRef(), secret_hash: sha(secret), status: 'awaiting_payment', ...o, features, amount, base_amount: base, screenshot: false,
+    const order = { id: crypto.randomUUID(), ref: newRef(), secret_hash: sha(secret), status: 'awaiting_payment', ...o, features, amount, base_amount: base, screenshot: false, events: [{ t, type: 'order_created', detail: '' }],
       ip: ipOf(req), ua: clean(req.headers['user-agent'], 200), created_at: t, updated_at: t, expires_at: new Date(Date.now() + PAY_WINDOW_MIN * 60e3).toISOString() }
     await store.insert(order)
     return send(res, 201, { ...publicOrder(order), token: secret })
   }
 
   // customer order actions
-  const om = p.match(/^\/api\/orders\/([0-9a-f-]{36})(?:\/(claim|cancel|renew|attempt))?$/)
+  const om = p.match(/^\/api\/orders\/([0-9a-f-]{36})(?:\/(claim|cancel|renew|attempt|event))?$/)
   if (om) {
     const o = await expireIfDue(await store.get(om[1]))
     const b = m === 'POST' ? await readJson(req) : {}
@@ -108,6 +108,13 @@ async function route(req, res, url) {
       const prev = Array.isArray(o.attempts) ? o.attempts : []
       const attempts = [...prev, { app, at: now() }].slice(-12)
       await store.update(o.id, { attempts, updated_at: now() })
+      return send(res, 200, { ok: true })
+    }
+    if (om[2] === 'event') {
+      if (limited('e:' + o.id, 60, 3600e3)) return send(res, 429, { error: 'slow down' })
+      const type = clean(b.type, 40).replace(/[^a-z0-9_:-]/gi, ''); if (!type) return send(res, 400, { error: 'type' })
+      const events = [...(Array.isArray(o.events) ? o.events : []), { t: now(), type, detail: clean(b.detail, 120) }].slice(-60)
+      await store.update(o.id, { events, updated_at: now() })
       return send(res, 200, { ok: true })
     }
     if (om[2] === 'cancel') { if (o.status === 'awaiting_payment') await store.update(o.id, { status: 'cancelled', updated_at: now() }); return send(res, 200, { ok: true }) }
