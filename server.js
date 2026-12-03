@@ -11,9 +11,16 @@ const ADMIN_PASS_HASH = process.env.ADMIN_PASS_HASH || '' // scrypt$<saltHex>$<h
 const SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex')
 const ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://rovsengine-ai.github.io,http://localhost:8765,http://127.0.0.1:8765').split(',')
 const PAY_WINDOW_MIN = 60
+const RZP_KEY_ID = process.env.RAZORPAY_KEY_ID || ''
+const RZP_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || ''
+const RZP_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || ''
+// WhatsApp alert to the admin via CallMeBot (free): WA_PHONE = 91XXXXXXXXXX, WA_APIKEY from CallMeBot.
+const WA_PHONE = process.env.WA_PHONE || ''
+const WA_APIKEY = process.env.WA_APIKEY || ''
 const FEATURES = ['live_rates', 'catalogue', 'orders', 'rate_alerts', 'gold_scheme', 'old_gold', 'repair', 'billing', 'khata', 'ai_chat', 'hindi', 'video_call', 'custom_order', 'offers', 'loyalty', 'certificates']
 
 const store = await openStore()
+console.log(`[api] razorpay=${RZP_KEY_ID && RZP_KEY_SECRET ? RZP_KEY_ID.slice(0, 9) : 'off'} whatsapp=${WA_PHONE && WA_APIKEY ? 'on' : 'off'}`)
 console.log(`[api] store=${store.kind} origins=${ORIGINS.join(' ')} admin=${ADMIN_PHONE ? 'configured' : 'NOT configured'}`)
 
 /* ---------- helpers ---------- */
@@ -57,10 +64,42 @@ async function expireIfDue(o) {
 }
 const newRef = () => 'RP' + crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 7)
 
+/* ---------- Razorpay + WhatsApp ---------- */
+async function rzp(path, body) {
+  const r = await fetch('https://api.razorpay.com/v1' + path, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Basic ' + Buffer.from(RZP_KEY_ID + ':' + RZP_KEY_SECRET).toString('base64') }, body: JSON.stringify(body) })
+  const d = await r.json().catch(() => ({})); if (!r.ok) throw Object.assign(new Error(d.error?.description || 'Razorpay error'), { rzp: true })
+  return d
+}
+const FEAT_NAMES = { live_rates: 'Live rates', catalogue: 'Catalogue', orders: 'Orders', rate_alerts: 'Rate alerts', gold_scheme: 'Gold scheme', old_gold: 'Old gold', repair: 'Repair', billing: 'Billing', khata: 'Khata', ai_chat: 'AI chat', hindi: 'Hindi', video_call: 'Video call', custom_order: 'Custom order', offers: 'Offers', loyalty: 'Loyalty', certificates: 'Certificates' }
+async function notifyPaid(o) {
+  if (!WA_PHONE || !WA_APIKEY || o.wa_sent) return
+  const f = (o.features || []).map((k) => FEAT_NAMES[k] || k).join(', ') || '—'
+  const text = [`✅ *New paid order ${o.ref}*`, `Amount: ₹${o.amount} (${o.method || 'upi'})`, o.rzp_payment_id ? `Razorpay: ${o.rzp_payment_id}` : o.utr ? `UTR: ${o.utr}` : '',
+    `Shop: ${o.shop}`, `Owner: ${o.name}`, `Phone: +91 ${o.phone}`, `Address: ${o.addr}`, o.insta ? `Instagram: @${o.insta}` : '', o.geo ? `Map: ${o.geo}` : '', `Features: ${f}`, o.notes ? `Notes: ${o.notes}` : ''].filter(Boolean).join('\n')
+  try {
+    const r = await fetch(`https://api.callmebot.com/whatsapp.php?phone=${encodeURIComponent(WA_PHONE)}&apikey=${encodeURIComponent(WA_APIKEY)}&text=${encodeURIComponent(text)}`)
+    if (r.ok) await store.update(o.id, { wa_sent: true }); else console.error('[wa] status', r.status)
+  } catch (e) { console.error('[wa]', e.message) }
+}
+async function markRzpPaid(o, paymentId) {
+  if (o.status === 'verified') return o
+  const t = now(), patch = { status: 'verified', method: 'razorpay', rzp_payment_id: paymentId, verified_at: t, claimed_at: o.claimed_at || t, updated_at: t }
+  await store.update(o.id, patch); const u = { ...o, ...patch }; notifyPaid(u); return u
+}
+
 /* ---------- routes ---------- */
 async function route(req, res, url) {
   const p = url.pathname, m = req.method
-  if (p === '/api/health') return send(res, 200, { ok: true, store: store.kind })
+  if (p === '/api/health') return send(res, 200, { ok: true, store: store.kind, razorpay: !!(RZP_KEY_ID && RZP_KEY_SECRET) })
+  // Razorpay webhook (backup confirmation if the customer closes the page right after paying)
+  if (m === 'POST' && p === '/api/razorpay/webhook') {
+    const raw = await new Promise((ok, bad) => { const c = []; let n = 0; req.on('data', (x) => { n += x.length; if (n > 1e6) req.destroy(); else c.push(x) }); req.on('end', () => ok(Buffer.concat(c))); req.on('error', bad) })
+    if (!RZP_WEBHOOK_SECRET || !eq(crypto.createHmac('sha256', RZP_WEBHOOK_SECRET).update(raw).digest('hex'), req.headers['x-razorpay-signature'] || '')) return send(res, 401, { error: 'bad signature' })
+    let ev; try { ev = JSON.parse(raw.toString()) } catch { return send(res, 400, { error: 'bad json' }) }
+    const pay = ev.payload?.payment?.entity
+    if (['payment.captured', 'order.paid'].includes(ev.event) && pay?.order_id) { const o = await store.byRzpOrder(pay.order_id); if (o && Math.round(o.amount * 100) === pay.amount) await markRzpPaid(o, pay.id) }
+    return send(res, 200, { ok: true })
+  }
 
   // create order
   if (m === 'POST' && p === '/api/orders') {
@@ -84,7 +123,7 @@ async function route(req, res, url) {
   }
 
   // customer order actions
-  const om = p.match(/^\/api\/orders\/([0-9a-f-]{36})(?:\/(claim|cancel|renew|attempt|event))?$/)
+  const om = p.match(/^\/api\/orders\/([0-9a-f-]{36})(?:\/(claim|cancel|renew|attempt|event|rzp|rzp-verify))?$/)
   if (om) {
     const o = await expireIfDue(await store.get(om[1]))
     const b = m === 'POST' ? await readJson(req) : {}
@@ -102,6 +141,19 @@ async function route(req, res, url) {
       const t = now()
       await store.update(o.id, { status: 'claimed', utr: utr || null, screenshot: !!b.screenshot, method: clean(b.method, 20) || null, claimed_at: t, updated_at: t })
       return send(res, 200, { ...publicOrder(o), status: 'claimed' })
+    }
+    if (om[2] === 'rzp') {
+      if (!RZP_KEY_ID || !RZP_KEY_SECRET) return send(res, 503, { error: 'Card / Razorpay payment is not switched on yet. Please pay by UPI below.' })
+      if (['verified', 'rejected', 'cancelled'].includes(o.status)) return send(res, 409, { error: 'This order is already ' + o.status + '.' })
+      let rid = o.rzp_order_id
+      if (!rid) { const r = await rzp('/orders', { amount: Math.round(o.amount * 100), currency: 'INR', receipt: o.ref, notes: { ref: o.ref, shop: o.shop, phone: o.phone } }); rid = r.id; await store.update(o.id, { rzp_order_id: rid, updated_at: now() }) }
+      return send(res, 200, { key: RZP_KEY_ID, orderId: rid, amount: Math.round(o.amount * 100), ref: o.ref, name: o.name, phone: o.phone, shop: o.shop })
+    }
+    if (om[2] === 'rzp-verify') {
+      const pid = clean(b.razorpay_payment_id, 40), sig = clean(b.razorpay_signature, 128)
+      if (!o.rzp_order_id || !pid || !eq(crypto.createHmac('sha256', RZP_KEY_SECRET).update(o.rzp_order_id + '|' + pid).digest('hex'), sig)) return send(res, 400, { error: 'Payment could not be verified. If money was deducted, WhatsApp us your order number.' })
+      const u = await markRzpPaid(o, pid)
+      return send(res, 200, { ...publicOrder(u), status: 'verified' })
     }
     if (om[2] === 'attempt') {
       const app = clean(b.app, 24) || 'upi'
@@ -151,10 +203,11 @@ async function route(req, res, url) {
       if (b.status) { if (!['verified', 'rejected', 'claimed', 'awaiting_payment'].includes(b.status)) return send(res, 400, { error: 'Bad status' }); patch.status = b.status; if (b.status === 'verified') patch.verified_at = now() }
       if (b.admin_note != null) patch.admin_note = clean(b.admin_note, 500)
       await store.update(o.id, patch)
+      if (patch.status === 'verified') notifyPaid({ ...o, ...patch })
       return send(res, 200, adminOrder({ ...o, ...patch }))
     }
     if (m === 'GET' && p === '/api/admin/export.csv') {
-      const rows = await store.list(5000), cols = ['created_at', 'ref', 'status', 'amount', 'base_amount', 'utr', 'screenshot', 'method', 'shop', 'name', 'phone', 'addr', 'insta', 'geo', 'features', 'notes', 'admin_note', 'claimed_at', 'verified_at']
+      const rows = await store.list(5000), cols = ['created_at', 'ref', 'status', 'amount', 'base_amount', 'utr', 'screenshot', 'method', 'shop', 'name', 'phone', 'addr', 'insta', 'geo', 'features', 'notes', 'admin_note', 'claimed_at', 'verified_at', 'rzp_payment_id']
       // neutralise spreadsheet formula injection
       const cell = (v) => { let s = Array.isArray(v) ? v.join('; ') : v == null ? '' : v instanceof Date ? v.toISOString() : String(v); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"' }
       return send(res, 200, [cols.join(','), ...rows.map((r) => cols.map((c) => cell(r[c])).join(','))].join('\r\n'), { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="rovs-orders.csv"' })
@@ -172,5 +225,5 @@ http.createServer(async (req, res) => {
   }
   if (origin && !ORIGINS.includes(origin)) return send(res, 403, { error: 'Origin not allowed' })
   try { await route(req, res, new URL(req.url, 'http://x')) }
-  catch (e) { const code = e.code === 413 || e.code === 400 ? e.code : 500; if (code === 500) console.error(e); send(res, code, { error: code === 500 ? 'Server error. Please WhatsApp us.' : e.message }) }
+  catch (e) { if (e.rzp) { console.error('[rzp]', e.message); return send(res, 502, { error: 'Online payment is unavailable right now. Please pay by UPI below.' }) } const code = e.code === 413 || e.code === 400 ? e.code : 500; if (code === 500) console.error(e); send(res, code, { error: code === 500 ? 'Server error. Please WhatsApp us.' : e.message }) }
 }).listen(PORT, () => console.log(`[api] listening on ${PORT}`))

@@ -25,6 +25,16 @@ services:
         sync: false
       - key: ADMIN_PASS_HASH
         sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: WA_PHONE
+        sync: false
+      - key: WA_APIKEY
+        sync: false
       - key: ALLOWED_ORIGINS
         value: https://rovsengine-ai.github.io
       - key: NODE_VERSION
