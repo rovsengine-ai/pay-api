@@ -23,6 +23,8 @@ services:
         generateValue: true
       - key: ADMIN_PHONE
         sync: false
+      - key: ADMINS
+        sync: false
       - key: ADMIN_PASS_HASH
         sync: false
       - key: RAZORPAY_KEY_ID

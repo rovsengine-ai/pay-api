@@ -21,7 +21,7 @@ const FEATURES = ['live_rates', 'catalogue', 'orders', 'rate_alerts', 'gold_sche
 
 const store = await openStore()
 console.log(`[api] razorpay=${RZP_KEY_ID && RZP_KEY_SECRET ? RZP_KEY_ID.slice(0, 9) : 'off'} whatsapp=${WA_PHONE && WA_APIKEY ? 'on' : 'off'}`)
-console.log(`[api] store=${store.kind} origins=${ORIGINS.join(' ')} admin=${ADMIN_PHONE ? 'configured' : 'NOT configured'}`)
+console.log(`[api] store=${store.kind} origins=${ORIGINS.join(' ')} admins=${process.env.ADMINS || ADMIN_PHONE ? "configured" : "NOT configured"}`)
 
 /* ---------- helpers ---------- */
 const now = () => new Date().toISOString()
@@ -34,8 +34,10 @@ const unsign = (tok) => {
   if (!eq(s, crypto.createHmac('sha256', SECRET).update(p).digest('base64url'))) return null
   try { const d = JSON.parse(Buffer.from(p, 'base64url').toString()); return d.exp > Date.now() ? d : null } catch { return null }
 }
-function checkPassword(pass) {
-  const [alg, salt, hash] = ADMIN_PASS_HASH.split('$'); if (alg !== 'scrypt' || !salt || !hash) return false
+// ADMINS = JSON list [{"name":"ROVS","phone":"9xxxxxxxxx","hash":"scrypt$..."}]; falls back to ADMIN_PHONE + ADMIN_PASS_HASH.
+const ADMINS = (() => { try { const a = JSON.parse(process.env.ADMINS || '[]'); if (Array.isArray(a) && a.length) return a } catch (e) { console.error('[api] bad ADMINS json') } return ADMIN_PHONE ? [{ name: 'Admin', phone: ADMIN_PHONE, hash: ADMIN_PASS_HASH }] : [] })()
+function checkPassword(pass, stored = ADMIN_PASS_HASH) {
+  const [alg, salt, hash] = String(stored || '').split('$'); if (alg !== 'scrypt' || !salt || !hash) return false
   return eq(crypto.scryptSync(String(pass), Buffer.from(salt, 'hex'), 32).toString('hex'), hash)
 }
 // simple in-memory rate limiter
@@ -185,8 +187,10 @@ async function route(req, res, url) {
     const b = await readJson(req)
     const phone = clean(b.phone, 24).replace(/\D/g, '').slice(-10)
     await new Promise((r) => setTimeout(r, 300 + crypto.randomInt(300)))
-    if (!ADMIN_PHONE || !eq(phone, ADMIN_PHONE) || !checkPassword(b.password)) return send(res, 401, { error: 'Wrong phone number or password.' })
-    return send(res, 200, { token: sign({ role: 'admin', exp: Date.now() + 12 * 3600e3 }) })
+    const who = ADMINS.find((a) => eq(phone, String(a.phone)))
+    if (!who || !checkPassword(b.password, who.hash)) return send(res, 401, { error: 'Wrong phone number or PIN.' })
+    console.log(`[api] admin login: ${who.name}`)
+    return send(res, 200, { token: sign({ role: 'admin', name: who.name, exp: Date.now() + 12 * 3600e3 }), name: who.name })
   }
 
   if (p.startsWith('/api/admin/')) {
@@ -202,6 +206,7 @@ async function route(req, res, url) {
       const patch = { updated_at: now() }
       if (b.status) { if (!['verified', 'rejected', 'claimed', 'awaiting_payment'].includes(b.status)) return send(res, 400, { error: 'Bad status' }); patch.status = b.status; if (b.status === 'verified') patch.verified_at = now() }
       if (b.admin_note != null) patch.admin_note = clean(b.admin_note, 500)
+      if (b.status) patch.admin_note = ((patch.admin_note ?? o.admin_note ?? '') + ` [${b.status} by ${s.name || 'admin'}]`).trim().slice(-500)
       await store.update(o.id, patch)
       if (patch.status === 'verified') notifyPaid({ ...o, ...patch })
       return send(res, 200, adminOrder({ ...o, ...patch }))
