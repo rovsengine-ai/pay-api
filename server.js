@@ -23,6 +23,9 @@ const FEATURES = ['live_rates', 'catalogue', 'orders', 'rate_alerts', 'gold_sche
 // Apps for other businesses: starting price by business plus a price per feature. Keep in step with PRICES in the main site's index.html.
 const PRICES = {"base": {"Restaurant or sweets": 8000, "Salon or spa": 8000, "Clinic or pharmacy": 9000, "Coaching or school": 9000, "Clothing or boutique": 8000, "Grocery or retail": 8000, "Other": 10000}, "feat": {"catalogue": 1000, "orders": 2000, "booking": 2000, "payments": 2000, "delivery": 2500, "billing": 2000, "khata": 1500, "alerts": 1000, "offers": 500, "loyalty": 1000, "staff": 1000, "login": 1000, "records": 1500, "chat": 2500, "admin": 1500, "lang": 500}}
 
+// Where the app itself is, set by us in the admin page. '' = not started. Separate from the payment status.
+const STAGES = ['', 'building', 'delivered', 'closed']
+
 const store = await openStore()
 console.log(`[api] razorpay=${RZP_KEY_ID && RZP_KEY_SECRET ? RZP_KEY_ID.slice(0, 9) : 'off'} whatsapp=${WA_PHONE && WA_APIKEY ? 'on' : 'off'}`)
 console.log(`[api] store=${store.kind} origins=${ORIGINS.join(' ')} admins=${process.env.ADMINS || ADMIN_PHONE ? "configured" : "NOT configured"}`)
@@ -211,13 +214,14 @@ async function route(req, res, url) {
     const s = unsign(auth); if (!s || s.role !== 'admin') return send(res, 401, { error: 'Please log in again.' })
     if (m === 'GET' && p === '/api/admin/orders') {
       const rows = await Promise.all((await store.list(1000)).map(expireIfDue))
-      return send(res, 200, { orders: rows.map(adminOrder), vpa: VPA, features: FEATURES })
+      return send(res, 200, { orders: rows.map(adminOrder), vpa: VPA, features: FEATURES, stages: STAGES })
     }
     const am = p.match(/^\/api\/admin\/orders\/([0-9a-f-]{36})$/)
     if (m === 'POST' && am) {
       const b = await readJson(req), o = await store.get(am[1]); if (!o) return send(res, 404, { error: 'Not found' })
       const patch = { updated_at: now() }
       if (b.status) { if (!['verified', 'rejected', 'claimed', 'awaiting_payment'].includes(b.status)) return send(res, 400, { error: 'Bad status' }); patch.status = b.status; if (b.status === 'verified') patch.verified_at = now() }
+      if (b.stage != null) { if (!STAGES.includes(b.stage)) return send(res, 400, { error: 'Bad stage' }); patch.stage = b.stage }
       if (b.admin_note != null) patch.admin_note = clean(b.admin_note, 500)
       if (b.status) patch.admin_note = ((patch.admin_note ?? o.admin_note ?? '') + ` [${b.status} by ${s.name || 'admin'}]`).trim().slice(-500)
       await store.update(o.id, patch)
@@ -225,7 +229,7 @@ async function route(req, res, url) {
       return send(res, 200, adminOrder({ ...o, ...patch }))
     }
     if (m === 'GET' && p === '/api/admin/export.csv') {
-      const rows = await store.list(5000), cols = ['created_at', 'ref', 'status', 'amount', 'base_amount', 'utr', 'screenshot', 'method', 'shop', 'name', 'phone', 'addr', 'insta', 'geo', 'features', 'notes', 'admin_note', 'claimed_at', 'verified_at', 'rzp_payment_id']
+      const rows = await store.list(5000), cols = ['created_at', 'ref', 'status', 'amount', 'base_amount', 'utr', 'screenshot', 'method', 'shop', 'name', 'phone', 'addr', 'insta', 'geo', 'features', 'notes', 'admin_note', 'claimed_at', 'verified_at', 'rzp_payment_id', 'stage']
       // neutralise spreadsheet formula injection
       const cell = (v) => { let s = Array.isArray(v) ? v.join('; ') : v == null ? '' : v instanceof Date ? v.toISOString() : String(v); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"' }
       return send(res, 200, [cols.join(','), ...rows.map((r) => cols.map((c) => cell(r[c])).join(','))].join('\r\n'), { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="rovs-orders.csv"' })

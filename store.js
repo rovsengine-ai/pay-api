@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs'
 
 const COLS = ['id', 'ref', 'secret_hash', 'status', 'shop', 'name', 'phone', 'addr', 'insta', 'geo', 'features', 'notes', 'amount', 'base_amount',
-  'method', 'utr', 'screenshot', 'admin_note', 'ip', 'ua', 'created_at', 'updated_at', 'expires_at', 'claimed_at', 'verified_at', 'attempts', 'events', 'rzp_order_id', 'rzp_payment_id', 'wa_sent']
+  'method', 'utr', 'screenshot', 'admin_note', 'ip', 'ua', 'created_at', 'updated_at', 'expires_at', 'claimed_at', 'verified_at', 'attempts', 'events', 'rzp_order_id', 'rzp_payment_id', 'wa_sent', 'stage']
 const jsonCol = (c) => c === 'features' || c === 'attempts' || c === 'events'
 
 export async function openStore() {
@@ -23,6 +23,7 @@ async function pgStore() {
   await pool.query("alter table rovs_orders add column if not exists attempts jsonb default '[]'")
   await pool.query("alter table rovs_orders add column if not exists events jsonb default '[]'")
   await pool.query('alter table rovs_orders add column if not exists rzp_order_id text, add column if not exists rzp_payment_id text, add column if not exists wa_sent boolean default false')
+  await pool.query("alter table rovs_orders add column if not exists stage text default ''")
   const row = (r) => r && { ...r, amount: Number(r.amount), base_amount: Number(r.base_amount) }
   return {
     kind: 'postgres',
