@@ -6,6 +6,9 @@ import { openStore } from './store.js'
 const PORT = Number(process.env.PORT || 8790)
 const VPA = process.env.VPA || '7355757202@hdfc'
 const PRICE = Number(process.env.PRICE || 8000)
+const MIN_AMOUNT = Number(process.env.MIN_AMOUNT || 5000)
+// SHA-256 of the private test-link key; only that key may create orders below MIN_AMOUNT.
+const TEST_KEY_HASH = process.env.TEST_KEY_HASH || '5cdb83699feb0e0f33c36baf18b1938fca7ca1b2cbc659155fc0b580d816c630'
 const ADMIN_PHONE = process.env.ADMIN_PHONE || ''
 const ADMIN_PASS_HASH = process.env.ADMIN_PASS_HASH || '' // scrypt$<saltHex>$<hashHex>, made with `npm run hash`
 const SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex')
@@ -113,7 +116,7 @@ async function route(req, res, url) {
     if (o.geo && !/^https:\/\/maps\.google\.com\/\?q=-?\d+\.\d+,-?\d+\.\d+$/.test(o.geo)) o.geo = ''
     const features = Array.isArray(b.features) ? [...new Set(b.features.map(String).filter((f) => FEATURES.includes(f)))] : []
     let base = PRICE
-    if (b.amount != null && Number(b.amount) !== PRICE) { const v = Math.round(Number(b.amount) * 100) / 100; if (!(v >= 1 && v <= PRICE)) return send(res, 400, { error: `Amount must be between ₹1 and ₹${PRICE}.` }); base = v }
+    if (b.amount != null && Number(b.amount) !== PRICE) { const v = Math.round(Number(b.amount) * 100) / 100; const min = eq(sha(String(b.testKey ?? '')), TEST_KEY_HASH) ? 1 : MIN_AMOUNT; if (!(v >= min && v <= PRICE)) return send(res, 400, { error: 'Please check the amount and try again.' }); base = v }
     // Charge the exact amount. Shaving paise made SBI and other apps reject the payment
     // ("exceeded the bank limit") even for ₹1. Orders are matched by the ref in the UPI note + UTR.
     const amount = base
