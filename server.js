@@ -20,6 +20,9 @@ const WA_PHONE = process.env.WA_PHONE || ''
 const WA_APIKEY = process.env.WA_APIKEY || ''
 const FEATURES = ['live_rates', 'catalogue', 'orders', 'rate_alerts', 'gold_scheme', 'old_gold', 'repair', 'billing', 'khata', 'ai_chat', 'hindi', 'video_call', 'custom_order', 'offers', 'loyalty', 'certificates']
 
+// Apps for other businesses: starting price by business plus a price per feature. Keep in step with PRICES in the main site's index.html.
+const PRICES = {"base": {"Restaurant or sweets": 8000, "Salon or spa": 8000, "Clinic or pharmacy": 9000, "Coaching or school": 9000, "Clothing or boutique": 8000, "Grocery or retail": 8000, "Other": 10000}, "feat": {"catalogue": 1000, "orders": 2000, "booking": 2000, "payments": 2000, "delivery": 2500, "billing": 2000, "khata": 1500, "alerts": 1000, "offers": 500, "loyalty": 1000, "staff": 1000, "login": 1000, "records": 1500, "chat": 2500, "admin": 1500, "lang": 500}}
+
 const store = await openStore()
 console.log(`[api] razorpay=${RZP_KEY_ID && RZP_KEY_SECRET ? RZP_KEY_ID.slice(0, 9) : 'off'} whatsapp=${WA_PHONE && WA_APIKEY ? 'on' : 'off'}`)
 console.log(`[api] store=${store.kind} origins=${ORIGINS.join(' ')} admins=${process.env.ADMINS || ADMIN_PHONE ? "configured" : "NOT configured"}`)
@@ -74,6 +77,7 @@ async function rzp(path, body) {
   return d
 }
 const FEAT_NAMES = { live_rates: 'Live rates', catalogue: 'Catalogue', orders: 'Orders', rate_alerts: 'Rate alerts', gold_scheme: 'Gold scheme', old_gold: 'Old gold', repair: 'Repair', billing: 'Billing', khata: 'Khata', ai_chat: 'AI chat', hindi: 'Hindi', video_call: 'Video call', custom_order: 'Custom order', offers: 'Offers', loyalty: 'Loyalty', certificates: 'Certificates' }
+Object.assign(FEAT_NAMES, { booking: 'Booking', payments: 'Online payments', delivery: 'Delivery tracking', alerts: 'Notifications', staff: 'Staff accounts', login: 'Customer login', records: 'Records and reports', chat: 'AI chat', admin: 'Admin panel', lang: 'Hindi or regional language' })
 async function notifyPaid(o) {
   if (!WA_PHONE || !WA_APIKEY || o.wa_sent) return
   const f = (o.features || []).map((k) => FEAT_NAMES[k] || k).join(', ') || '—'
@@ -108,13 +112,21 @@ async function route(req, res, url) {
   if (m === 'POST' && p === '/api/orders') {
     if (limited('o:' + ipOf(req), 40, 3600e3)) return send(res, 429, { error: 'Too many orders from this network. Please try later or WhatsApp us.' })
     const b = await readJson(req)
-    const o = { shop: clean(b.shop, 50), name: clean(b.name, 50), phone: clean(b.phone, 10).replace(/\D/g, ''), addr: clean(b.addr, 300), insta: clean(b.insta, 60).replace(/^@+/, ''), geo: clean(b.geo, 80), notes: clean(b.notes, 600) }
+    const o = { shop: clean(b.shop, 50), name: clean(b.name, 50), phone: clean(b.phone, 10).replace(/\D/g, ''), addr: clean(b.addr, 300), insta: clean(b.insta, 60).replace(/^@+/, ''), geo: clean(b.geo, 80), notes: clean(b.notes, b.kind === 'custom' ? 1100 : 600) }
     if (!o.shop || !o.name || o.addr.length < 5) return send(res, 400, { error: 'Please fill shop, owner name and address.' })
     if (!/^[6-9]\d{9}$/.test(o.phone)) return send(res, 400, { error: 'Enter a valid 10-digit mobile number.' })
     if (o.geo && !/^https:\/\/maps\.google\.com\/\?q=-?\d+\.\d+,-?\d+\.\d+$/.test(o.geo)) o.geo = ''
-    const features = Array.isArray(b.features) ? [...new Set(b.features.map(String).filter((f) => FEATURES.includes(f)))] : []
+    const custom = b.kind === 'custom', allowed = custom ? Object.keys(PRICES.feat) : FEATURES
+    const features = Array.isArray(b.features) ? [...new Set(b.features.map(String).filter((f) => allowed.includes(f)))] : []
     let base = PRICE
-    if (b.amount != null && Number(b.amount) !== PRICE) { const v = Math.round(Number(b.amount) * 100) / 100; if (!(v >= MIN_AMOUNT && v <= PRICE)) return send(res, 400, { error: 'Please check the amount and try again.' }); base = v }
+    if (custom) {
+      // the price always comes from our own list; the page only tells us what it showed, so we never charge a different total
+      const type = String(b.type || '')
+      if (!Object.hasOwn(PRICES.base, type) || !features.length) return send(res, 400, { error: 'Choose your business and at least one feature.' })
+      base = PRICES.base[type] + features.reduce((n, f) => n + PRICES.feat[f], 0)
+      if (Number(b.amount) !== base) return send(res, 409, { error: 'Our prices have changed. Please refresh the page to see the new total.' })
+      o.notes = clean(`App for: ${type}. ${o.notes}`, 1200)
+    } else if (b.amount != null && Number(b.amount) !== PRICE) { const v = Math.round(Number(b.amount) * 100) / 100; if (!(v >= MIN_AMOUNT && v <= PRICE)) return send(res, 400, { error: 'Please check the amount and try again.' }); base = v }
     // Charge the exact amount. Shaving paise made SBI and other apps reject the payment
     // ("exceeded the bank limit") even for ₹1. Orders are matched by the ref in the UPI note + UTR.
     const amount = base
